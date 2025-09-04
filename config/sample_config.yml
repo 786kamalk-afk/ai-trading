@@ -1,0 +1,13 @@
+# Sample config for paper trading
+account:
+  type: paper
+  starting_capital: 100000
+
+data:
+  source: csv
+  path: data/sample_prices.csv
+
+risk:
+  position_size: 0.1
+  slippage: 0.0005
+  commission: 0.0003

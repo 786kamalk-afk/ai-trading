@@ -1,0 +1,144 @@
+from __future__ import annotations
+import os
+import httpx
+import asyncio
+import time
+from typing import Protocol, runtime_checkable
+from dotenv import load_dotenv
+from pathlib import Path
+
+# .env file ko properly load karne ke liye with correct path
+env_path = Path(__file__).resolve().parent.parent / '.env'
+load_dotenv(dotenv_path=env_path, override=True)
+
+# Debugging ke liye
+print(f"Loading .env from: {env_path}")
+print(f"DEEPSEEK_API_KEY exists: {'DEEPSEEK_API_KEY' in os.environ}")
+if 'DEEPSEEK_API_KEY' in os.environ:
+    print(f"API key: {os.environ['DEEPSEEK_API_KEY'][:10]}...")  # First 10 characters only for security
+
+@runtime_checkable
+class LLMInterface(Protocol):
+    async def explain(self, prompt: str, max_tokens: int = 256) -> str: ...
+
+class RuleBasedExplainer:
+    async def explain(self, prompt: str, max_tokens: int = 256) -> str:
+        p = prompt.lower()
+        if "why buy" in p or "why enter" in p:
+            return "Model signals BUY because momentum is positive and risk checks pass."
+        if "why sell" in p or "why exit" in p:
+            return "Model signals SELL because momentum faded and target reached."
+        return "No strong textual explanation could be inferred from the prompt."
+
+class OpenAIAdapter:
+    def __init__(self):
+        self.api_key = os.getenv("OPENAI_API_KEY")
+        self.model = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+
+    async def explain(self, prompt: str, max_tokens: int = 256) -> str:
+        try:
+            import openai
+        except Exception as e:
+            raise RuntimeError("OpenAI SDK not available — install openai or use RuleBasedExplainer")
+        
+        try:
+            resp = openai.ChatCompletion.create(
+                model=self.model,
+                messages=[{"role": "user", "content": prompt}],
+                max_tokens=max_tokens,
+                temperature=0.1,
+            )
+            return resp.choices[0].message.content
+        except Exception as e:
+            print(f"OpenAI API error: {str(e)}")
+            raise
+
+class DeepSeekAdapter:
+    def __init__(self):
+        # Direct API key set kardi agar .env se nahi mili toh
+        self.api_key = os.getenv("DEEPSEEK_API_KEY") or "sk-ad9748aa58714751aa9de8498eb7f5a1"
+        self.model = os.getenv("DEEPSEEK_MODEL", "deepseek-chat")
+        self.base_url = "https://api.deepseek.com/v1"
+        self.retry_count = 3
+        self.timeout = 30
+        self.last_request_time = 0
+        self.min_request_interval = 1
+
+    async def explain(self, prompt: str, max_tokens: int = 256) -> str:
+        if not self.api_key:
+            raise ValueError("DeepSeek API key not found in environment variables")
+        
+        # Rate limiting
+        current_time = time.time()
+        time_since_last_request = current_time - self.last_request_time
+        if time_since_last_request < self.min_request_interval:
+            wait_time = self.min_request_interval - time_since_last_request
+            await asyncio.sleep(wait_time)
+        
+        self.last_request_time = time.time()
+        
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json"
+        }
+        
+        data = {
+            "model": self.model,
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": max_tokens,
+            "temperature": 0.1
+        }
+        
+        # Retry logic with error handling
+        for attempt in range(self.retry_count):
+            try:
+                async with httpx.AsyncClient() as client:
+                    response = await client.post(
+                        f"{self.base_url}/chat/completions",
+                        headers=headers,
+                        json=data,
+                        timeout=self.timeout
+                    )
+                    
+                    if response.status_code == 200:
+                        return response.json()["choices"][0]["message"]["content"]
+                    elif response.status_code == 429:
+                        wait_time = 2 ** attempt
+                        print(f"Rate limited. Waiting {wait_time} seconds...")
+                        await asyncio.sleep(wait_time)
+                        continue
+                    else:
+                        error_msg = f"DeepSeek API error: {response.status_code} - {response.text}"
+                        raise RuntimeError(error_msg)
+                        
+            except Exception as e:
+                print(f"DeepSeek attempt {attempt + 1} failed: {str(e)}")
+                if attempt == self.retry_count - 1:
+                    try:
+                        print("Falling back to OpenAI...")
+                        openai_adapter = OpenAIAdapter()
+                        return await openai_adapter.explain(prompt, max_tokens)
+                    except Exception as openai_error:
+                        print(f"OpenAI also failed: {str(openai_error)}")
+                        rule_based = RuleBasedExplainer()
+                        return await rule_based.explain(prompt, max_tokens)
+                await asyncio.sleep(1)
+        
+        rule_based = RuleBasedExplainer()
+        return await rule_based.explain(prompt, max_tokens)
+
+def get_llm_adapter() -> LLMInterface:
+    provider = os.getenv("LLM_PROVIDER", "deepseek").lower()
+    
+    try:
+        if provider == "openai":
+            return OpenAIAdapter()
+        elif provider == "deepseek":
+            return DeepSeekAdapter()
+        else:
+            print(f"Unknown provider {provider}, using rule-based explainer")
+            return RuleBasedExplainer()
+    except Exception as e:
+        print(f"Error creating {provider} adapter: {str(e)}")
+        print("Falling back to rule-based explainer")
+        return RuleBasedExplainer()
